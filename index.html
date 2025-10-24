@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Product Catalog (MongoDB Atlas + Realm Web SDK)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <!-- Realm Web SDK (CDN) - uses unpkg / bundle.iife per MongoDB docs -->
+  <script src="https://unpkg.com/realm-web/dist/bundle.iife.js"></script>
+
+  <style>
+    /* Simple modern styling */
+    :root{
+      --bg:#f6f8fa; --card:#ffffff; --accent:#2563eb; --muted:#6b7280;
+      font-family:Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+    }
+    body{background:var(--bg); margin:0; padding:36px; color:#111827;}
+    .container{max-width:980px; margin:0 auto;}
+    header{display:flex;align-items:center;gap:16px;margin-bottom:18px}
+    h1{font-size:20px;margin:0}
+    .grid{display:grid;grid-template-columns:1fr 360px;gap:18px}
+    .card{background:var(--card); border-radius:12px; padding:18px; box-shadow:0 6px 20px rgba(17,24,39,0.06);}
+    .product-list{display:grid;gap:12px}
+    .product{display:flex;align-items:center;justify-content:space-between;padding:12px;border-radius:8px;background:#f8fafc}
+    .meta{display:flex;align-items:center;gap:12px}
+    .thumb{width:56px;height:56px;border-radius:8px;object-fit:cover;background:#e6eefc;display:flex;align-items:center;justify-content:center;color:var(--muted)}
+    .name{font-weight:600}
+    .price{color:var(--accent);font-weight:700}
+    label{display:block;margin-top:10px;font-size:13px;color:var(--muted)}
+    input[type="text"], input[type="number"], textarea{width:100%;padding:8px;border:1px solid #e6e9ef;border-radius:8px;margin-top:6px;font-size:14px}
+    button{background:var(--accent);color:white;border:none;padding:10px 12px;border-radius:8px;cursor:pointer}
+    .btn-ghost{background:transparent;color:var(--accent);border:1px solid rgba(37,99,235,0.12)}
+    .row{display:flex;gap:8px}
+    .small{font-size:13px;color:var(--muted)}
+    .muted{color:var(--muted)}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Product Catalog — Demo</h1>
+      <div class="small muted">Editable list (MongoDB Atlas + Realm Web SDK)</div>
+    </header>
+
+    <div class="grid">
+      <!-- Left: Product list -->
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+          <strong>Products</strong>
+          <div class="small muted" id="status">Loading...</div>
+        </div>
+
+        <div id="products" class="product-list">
+          <!-- Products will be inserted here -->
+        </div>
+
+        <div style="margin-top:12px; text-align:center;">
+          <button id="refreshBtn" class="btn-ghost">Refresh</button>
+        </div>
+      </div>
+
+      <!-- Right: Add / Edit form -->
+      <div class="card">
+        <strong id="formTitle">Add Product</strong>
+
+        <label for="pname">Name</label>
+        <input id="pname" type="text" placeholder="Product name" />
+
+        <label for="pdesc">Description</label>
+        <textarea id="pdesc" rows="3" placeholder="Short description"></textarea>
+
+        <label for="pprice">Price (INR)</label>
+        <input id="pprice" type="number" placeholder="100" />
+
+        <label for="pimage">Image URL (optional)</label>
+        <input id="pimage" type="text" placeholder="https://..." />
+
+        <div style="margin-top:12px" class="row">
+          <button id="saveBtn">Add</button>
+          <button id="cancelBtn" class="btn-ghost" style="display:none">Cancel</button>
+        </div>
+
+        <div style="margin-top:12px" class="small muted">
+          This demo uses the MongoDB Realm Web SDK from the browser. Replace the placeholders in the script at the bottom with your APP ID and data source.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    /*****************************************************************************
+     * CONFIG - REPLACE THESE VALUES
+     *
+     * 1) Create an Atlas cluster + Atlas App (App Services / Realm)
+     * 2) Enable Anonymous (or other) auth and add a Data Source (linked cluster name)
+     * 3) Create rules for the collection (simple rules for demo) and deploy the App
+     * 4) Replace APP_ID and DATA_SOURCE_NAME below
+     *
+     * See MongoDB docs: Quickstart / Install / Query (Realm Web SDK).
+     *****************************************************************************/
+    const APP_ID = "YOUR_APP_ID";                // e.g. "myapp-abcde"
+    const DATA_SOURCE_NAME = "Cluster0";         // exactly the linked service name in App Services
+    const DB_NAME = "catalog";                   // your database name
+    const COLLECTION_NAME = "products";          // your collection name
+
+    // ----------------- end config -----------------
+
+    // global refs
+    let app, currentUser, mongodb, collection;
+    let editingId = null;
+
+    // convenience DOM refs
+    const statusEl = document.getElementById('status');
+    const productsEl = document.getElementById('products');
+    const refreshBtn = document.getElementById('refreshBtn');
+    const saveBtn = document.getElementById('saveBtn');
+    const cancelBtn = document.getElementById('cancelBtn');
+    const formTitle = document.getElementById('formTitle');
+
+    // form inputs
+    const pname = document.getElementById('pname');
+    const pdesc = document.getElementById('pdesc');
+    const pprice = document.getElementById('pprice');
+    const pimage = document.getElementById('pimage');
+
+    // Wait for SDK to be available
+    if (!window.Realm) {
+      alert('Realm Web SDK not loaded. Check the script tag. See docs for "https://unpkg.com/realm-web/dist/bundle.iife.js"');
+      statusEl.textContent = 'SDK missing';
+      throw new Error('Realm SDK missing');
+    }
+
+    // Initialize
+    async function init() {
+      statusEl.textContent = 'Connecting...';
+
+      // Initialize Realm App
+      app = new Realm.App({ id: APP_ID });
+      try {
+        // Log in anonymously for demo (use proper auth in production)
+        const credentials = Realm.Credentials.anonymous();
+        currentUser = await app.logIn(credentials);
+
+        // get MongoDB client & collection handle
+        mongodb = currentUser.mongoClient(DATA_SOURCE_NAME);
+        collection = mongodb.db(DB_NAME).collection(COLLECTION_NAME);
+
+        statusEl.textContent = 'Connected';
+        await fetchProducts();
+      } catch (err) {
+        console.error('Init error', err);
+        statusEl.textContent = 'Error: ' + (err.message || err);
+      }
+    }
+
+    // Fetch list of products
+    async function fetchProducts(){
+      statusEl.textContent = 'Loading products...';
+      productsEl.innerHTML = '';
+      try {
+        // simple find all (sorted by name)
+        const products = await collection.find({}, { sort: { name: 1 } });
+        if (!products.length) {
+          productsEl.innerHTML = '<div class="small muted">No products yet.</div>';
+        } else {
+          products.forEach(renderProduct);
+        }
+        statusEl.textContent = 'Loaded ' + products.length + ' products';
+      } catch (err) {
+        console.error('fetchProducts', err);
+        productsEl.innerHTML = '<div class="small muted">Failed to load products.</div>';
+        statusEl.textContent = 'Error';
+      }
+    }
+
+    // Render a single product in the list
+    function renderProduct(p){
+      // create wrapper
+      const item = document.createElement('div');
+      item.className = 'product';
+
+      const left = document.createElement('div');
+      left.className = 'meta';
+
+      const thumb = document.createElement('div');
+      thumb.className = 'thumb';
+      if (p.image) {
+        const img = document.createElement('img');
+        img.src = p.image;
+        img.alt = p.name;
+        img.style.width = '56px';
+        img.style.height = '56px';
+        img.style.borderRadius = '8px';
+        img.style.objectFit = 'cover';
+        thumb.innerHTML = '';
+        thumb.appendChild(img);
+      } else {
+        thumb.textContent = p.name ? p.name[0].toUpperCase() : '?';
+      }
+
+      const txt = document.createElement('div');
+      txt.innerHTML = `<div class="name">${escapeHtml(p.name)}</div>
+                       <div class="small muted">${escapeHtml((p.description||'').slice(0,80))}</div>`;
+
+      left.appendChild(thumb);
+      left.appendChild(txt);
+
+      const right = document.createElement('div');
+      right.style.display = 'flex';
+      right.style.flexDirection = 'column';
+      right.style.alignItems = 'flex-end';
+      right.style.gap = '6px';
+
+      const price = document.createElement('div');
+      price.className = 'price';
+      price.textContent = '₹ ' + (p.price || 0);
+
+      const controls = document.createElement('div');
+      controls.className = 'row';
+
+      const editBtn = document.createElement('button');
+      editBtn.className = 'btn-ghost';
+      editBtn.textContent = 'Edit';
+      editBtn.onclick = () => startEdit(p);
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'btn-ghost';
+      delBtn.textContent = 'Delete';
+      delBtn.onclick = () => removeProduct(p._id);
+
+      controls.appendChild(editBtn);
+      controls.appendChild(delBtn);
+
+      right.appendChild(price);
+      right.appendChild(controls);
+
+      item.appendChild(left);
+      item.appendChild(right);
+
+      productsEl.appendChild(item);
+    }
+
+    // Add or update product
+    async function saveProduct(){
+      const name = pname.value.trim();
+      const description = pdesc.value.trim();
+      const price = Number(pprice.value);
+      const image = pimage.value.trim();
+
+      if (!name) { alert('Name required'); return; }
+
+      saveBtn.disabled = true;
+      saveBtn.textContent = editingId ? 'Saving...' : 'Adding...';
+
+      try {
+        if (editingId) {
+          // update
+          await collection.updateOne(
+            { _id: editingId },
+            { $set: { name, description, price, image } }
+          );
+          clearForm();
+          await fetchProducts();
+          statusEl.textContent = 'Product updated';
+        } else {
+          // insert
+          await collection.insertOne({ name, description, price, image, createdAt: new Date() });
+          clearForm();
+          await fetchProducts();
+          statusEl.textContent = 'Product added';
+        }
+      } catch (err) {
+        console.error('saveProduct', err);
+        alert('Save failed: ' + (err.message || err));
+      } finally {
+        saveBtn.disabled = false;
+        saveBtn.textContent = editingId ? 'Save' : 'Add';
+      }
+    }
+
+    // Start editing a product
+    function startEdit(p){
+      editingId = p._id;
+      formTitle.textContent = 'Edit Product';
+      pname.value = p.name || '';
+      pdesc.value = p.description || '';
+      pprice.value = p.price || 0;
+      pimage.value = p.image || '';
+      saveBtn.textContent = 'Save';
+      cancelBtn.style.display = 'inline-block';
+    }
+
+    // Cancel editing
+    function clearForm(){
+      editingId = null;
+      formTitle.textContent = 'Add Product';
+      pname.value = '';
+      pdesc.value = '';
+      pprice.value = '';
+      pimage.value = '';
+      saveBtn.textContent = 'Add';
+      cancelBtn.style.display = 'none';
+    }
+
+    // Delete
+    async function removeProduct(id){
+      if (!confirm('Delete this product?')) return;
+      try {
+        await collection.deleteOne({ _id: id });
+        await fetchProducts();
+        statusEl.textContent = 'Deleted';
+      } catch (err) {
+        console.error('removeProduct', err);
+        alert('Delete failed: ' + (err.message || err));
+      }
+    }
+
+    // Helpers
+    function escapeHtml(s){
+      if (!s) return '';
+      return s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+    }
+
+    // wire UI
+    refreshBtn.onclick = fetchProducts;
+    saveBtn.onclick = saveProduct;
+    cancelBtn.onclick = clearForm;
+
+    // init now (no waiting)
+    init();
+
+    // Extra: try to refresh automatically every 60s for demo
+    setInterval(() => {
+      if (app && collection) fetchProducts();
+    }, 60000);
+  </script>
+</body>
+</html>
